@@ -24,7 +24,6 @@ jobs:
     name: Test GitHub Action (URL to Markdown)
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Convert example.com to Markdown
       - name: Serve the local test page
         run: |
           python3 -m http.server 8099 --bind 127.0.0.1 --directory test-pages >/dev/null 2>&1 &
