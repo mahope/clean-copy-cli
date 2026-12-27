@@ -177,13 +177,13 @@ The `--url` mode strips scripts, styles, nav/footer boilerplate and keeps the la
 
 ## Supported platforms
 
-The `--url` extraction mode is tested live (in `test.js`) against real pages
-from every major publishing platform. If it works on your site, it works —
-the extractor is CMS-agnostic and never requires anything installed on the
-server.
+CI tests the `--url` extraction mode against fixed pages in `test-pages/` that
+copy the structure of the major publishing platforms. `node test.js --live`
+also fetches the real pages below. The extractor is CMS-agnostic and never
+requires anything installed on the server.
 
-| Platform | Live-tested example |
-|----------|---------------------|
+| Platform | Page used with `--live` |
+|----------|------------------------|
 | MediaWiki | [Wikipedia](https://en.wikipedia.org/wiki/Markdown) |
 | Shopify (custom storefront) | [shopify.com/blog](https://www.shopify.com/blog/what-is-ecommerce) |
 | Wix | [wix.com/blog](https://www.wix.com/blog/what-is-a-blog) |
@@ -196,7 +196,7 @@ server.
 | Eleventy | [v8.dev](https://v8.dev/blog/json-stringify) |
 | Custom static | [blog.rust-lang.org](https://blog.rust-lang.org/2026/08/21/enabling-next-solver-on-nightly/) |
 
-All of these run in CI on every push — a regression on any platform fails the build.
+The live pages belong to others and change without notice, so CI does not depend on them.
 
 ## Privacy
 

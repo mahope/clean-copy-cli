@@ -1,7 +1,9 @@
 #!/usr/bin/env node
 // Tests for the clean-copy CLI. Run: node test.js
+// Add --live to also fetch real pages from other sites.
 'use strict';
-const { execFileSync } = require('child_process');
+const { execFile, execFileSync } = require('child_process');
+const http = require('http');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
@@ -110,8 +112,6 @@ try {
 } catch (e) {
   checkTrue('bare non-URL arg stays a file (fails on missing file)', e.status === 1 && /no such file/i.test(e.stderr));
 }
-checkTrue('bare https URL accepted as --url',
-  /^https?:\/\//i.test('https://example.com/x'));
 
 // 14. tag with '>' inside a quoted attribute must not leak (Wikipedia data-mw)
 check('quoted attr with > stripped cleanly',
@@ -138,8 +138,57 @@ checkTrue('extractReadable depth-matched pairing',
   })());
 
 
-// ── Real-world URL extraction (live network; skipped if offline) ──
-console.log('\nURL extraction against real pages:');
+// ── URL extraction against our own pages in test-pages/ ──
+// Served from this process, so the CLI has to run asynchronously.
+async function localPages() {
+  console.log('\nURL extraction against local pages:');
+  const pages = path.join(__dirname, 'test-pages');
+  const hits = {};
+  const server = http.createServer((req, res) => {
+    hits[req.url] = (hits[req.url] || 0) + 1;
+    if (req.url === '/moved') { res.writeHead(302, { location: '/article.html' }); return res.end(); }
+    if (req.url === '/empty-once' && hits[req.url] === 1) { res.writeHead(200); return res.end(''); }
+    const file = path.join(pages, path.basename(req.url === '/empty-once' ? 'article.html' : req.url));
+    if (!fs.existsSync(file)) { res.writeHead(404); return res.end('missing'); }
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+    res.end(fs.readFileSync(file));
+  });
+  await new Promise((ok) => server.listen(0, '127.0.0.1', ok));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const fetchPage = (...args) => new Promise((ok) => execFile('node', [CLI, ...args, '-q'],
+    { encoding: 'utf8', timeout: 60000 }, (err, stdout, stderr) => ok({ code: err ? err.code : 0, out: stdout, stderr })));
+  const page = async (name, start, end, absent) => {
+    const { code, out } = await fetchPage('--url', `${base}/${name}`);
+    checkTrue(`${name}: starts with the article`, code === 0 && out.startsWith(start), 'output started: ' + JSON.stringify(out.slice(0, 120)));
+    checkTrue(`${name}: keeps the last paragraph`, out.includes(end));
+    for (const text of absent) checkTrue(`${name}: leaves out "${text}"`, code === 0 && out.length > 0 && !out.includes(text));
+  };
+  try {
+    await page('article.html', '# Local article', 'Paragraph 14 about the local article', ['Menu entry', 'Footer text', '.leak']);
+    // Wikipedia: print-only line, maintenance box and navigation box.
+    await page('wiki.html', 'Paragraph 1 about wiki markup', 'Paragraph 14 about wiki markup', ['free encyclopedia', 'relies', 'Navigation box']);
+    // Storefronts: itemprop=articleBody wins over a larger wrapper.
+    await page('store.html', '## What is a store', 'Paragraph 14 about running a store', ['Start selling', 'the store itself']);
+    // News sites: ads and role=banner go, an article with class "has-sidebar" stays.
+    await page('news.html', '# News headline', 'Paragraph 14 about the news', ['Sign in', 'Advertisement', 'related news']);
+    // Site builders: the article sits inside several wrappers with page chrome.
+    await page('builder.html', '# What is a blog', 'Paragraph 24 about blogs', ['top of page', 'Menu entry', 'mailing list']);
+
+    const bare = await fetchPage(`${base}/article.html`);
+    checkTrue('bare URL is fetched like --url', bare.code === 0 && bare.out.startsWith('# Local article'));
+    const moved = await fetchPage('--url', `${base}/moved`);
+    checkTrue('redirect is followed', moved.code === 0 && moved.out.startsWith('# Local article'));
+    const retried = await fetchPage('--url', `${base}/empty-once`);
+    checkTrue('empty body is fetched again', retried.out.startsWith('# Local article') && hits['/empty-once'] === 2);
+    const missing = await fetchPage('--url', `${base}/missing.html`);
+    checkTrue('HTTP 404 fails cleanly', missing.code === 1 && /HTTP 404/.test(missing.stderr));
+  } finally {
+    server.close();
+  }
+}
+
+// ── Real-world URL extraction (live network, only with --live) ──
+// Other people's pages change without notice, so CI never depends on them.
 const MIN_CHARS_DEFAULT = 2000; // every live-tested page is a full article
 function tryUrl(url, checks, opts) {
   opts = opts || {};
@@ -175,92 +224,102 @@ function tryUrl(url, checks, opts) {
   for (const [name, fn] of checks) checkTrue(url + ': ' + name, fn(out), 'output started: ' + JSON.stringify(out.slice(0, 120)));
 }
 
-// Wikipedia: maintenance banner and hatnote must not lead the output
-tryUrl('https://en.wikipedia.org/wiki/Markdown', [
-  ['does not start with maintenance/hatnote cruft',
-   (o) => !/^(From Wikipedia|Skip to content|This article \*\*relies)/.test(o)],
-  ['contains main article prose', (o) => /Markdown/.test(o) && o.length > 5000],
-]);
+function livePages() {
+  console.log('\nURL extraction against real pages:');
 
-// Shopify (custom storefront): itemprop=articleBody microdata must win over
-// the nav-heavy promo banner wrapper.
-tryUrl('https://www.shopify.com/blog/what-is-ecommerce', [
-  ['does not start with promo banner', (o) => !/^Start selling with Shopify/.test(o)],
-  ['starts in article prose', (o) => o.length > 3000 && /ecommerce/i.test(o.slice(0, 2000))],
-]);
+  // Wikipedia: maintenance banner and hatnote must not lead the output
+  tryUrl('https://en.wikipedia.org/wiki/Markdown', [
+    ['does not start with maintenance/hatnote cruft',
+     (o) => !/^(From Wikipedia|Skip to content|This article \*\*relies)/.test(o)],
+    ['contains main article prose', (o) => /Markdown/.test(o) && o.length > 5000],
+  ]);
 
-// Wix blog: page chrome ("top of page", signup CTA) must not lead the output.
-tryUrl('https://www.wix.com/blog/what-is-a-blog', [
-  ['does not start with wix chrome', (o) => !/^top of page|^Try for free|^Start Now/.test(o)],
-  ['contains article prose', (o) => o.length > 2000 && /what is a blog/i.test(o)],
-]);
-// Squarespace blog: nav/hero/lead-magnet chrome must not lead the output.
-tryUrl('https://blog.squarespace.com/how-to-start-a-blog', [
-  ['does not start with squarespace chrome', (o) => !/^\[Making It\]/.test(o)],
-  ['starts in article prose', (o) => o.length > 3000 && /blog/i.test(o.slice(0, 300))],
-]);
+  // Shopify (custom storefront): itemprop=articleBody microdata must win over
+  // the nav-heavy promo banner wrapper.
+  tryUrl('https://www.shopify.com/blog/what-is-ecommerce', [
+    ['does not start with promo banner', (o) => !/^Start selling with Shopify/.test(o)],
+    ['starts in article prose', (o) => o.length > 3000 && /ecommerce/i.test(o.slice(0, 2000))],
+  ]);
 
-// Ghost resources (Ghost CMS): nav chrome must not lead the output.
-tryUrl('https://ghost.org/resources/', [
-  ['does not start with ghost nav chrome', (o) => !/^(Sign in|Start here)/.test(o)],
-  ['contains substantial content', (o) => o.length > 2000],
-]);
+  // Wix blog: page chrome ("top of page", signup CTA) must not lead the output.
+  tryUrl('https://www.wix.com/blog/what-is-a-blog', [
+    ['does not start with wix chrome', (o) => !/^top of page|^Try for free|^Start Now/.test(o)],
+    ['contains article prose', (o) => o.length > 2000 && /what is a blog/i.test(o)],
+  ]);
+  // Squarespace blog: nav/hero/lead-magnet chrome must not lead the output.
+  tryUrl('https://blog.squarespace.com/how-to-start-a-blog', [
+    ['does not start with squarespace chrome', (o) => !/^\[Making It\]/.test(o)],
+    ['starts in article prose', (o) => o.length > 3000 && /blog/i.test(o.slice(0, 300))],
+  ]);
 
-// 404media (Ghost-based news site): ad containers (.ad / .ad-leaderboard)
-// and sidebar must not lead the output; article prose starts first.
-tryUrl('https://www.404media.co/404-media-now-has-a-full-text-rss-feed/', [
-  ['does not start with ad chrome', (o) => !/^Advertisement|^Go ad free/.test(o)],
-  ['starts in article prose', (o) => o.length > 2000 && /full text RSS feeds/i.test(o)],
-]);
+  // Ghost resources (Ghost CMS): nav chrome must not lead the output.
+  tryUrl('https://ghost.org/resources/', [
+    ['does not start with ghost nav chrome', (o) => !/^(Sign in|Start here)/.test(o)],
+    ['contains substantial content', (o) => o.length > 2000],
+  ]);
 
-// Substack: site header image + "SubscribeSign in" chrome must not lead the
-// output; the post title and body must be present.
-tryUrl('https://www.astralcodexten.com/p/moderation-is-different-from-censorship', [
-  ['starts in article prose', (o) => /Moderation/.test(o) && o.length > 5000],
-  ['no subscribe/sign-in chrome lead', (o) => !/^SubscribeSign in/.test(o.slice(0, 5))],
-], { retries: 2 });
+  // 404media (Ghost-based news site): ad containers (.ad / .ad-leaderboard)
+  // and sidebar must not lead the output; article prose starts first.
+  tryUrl('https://www.404media.co/404-media-now-has-a-full-text-rss-feed/', [
+    ['does not start with ad chrome', (o) => !/^Advertisement|^Go ad free/.test(o)],
+    ['starts in article prose', (o) => o.length > 2000 && /full text RSS feeds/i.test(o)],
+  ]);
 
-// Substack (The Pragmatic Engineer): same platform, different publication.
-tryUrl('https://newsletter.pragmaticengineer.com/p/the-pulse-we-need-to-talk-about-migrations', [
-  ['contains article content', (o) => /migrations?/i.test(o) && o.length > 2000],
-], { retries: 2 });
+  // Substack: site header image + "SubscribeSign in" chrome must not lead the
+  // output; the post title and body must be present.
+  tryUrl('https://www.astralcodexten.com/p/moderation-is-different-from-censorship', [
+    ['starts in article prose', (o) => /Moderation/.test(o) && o.length > 5000],
+    ['no subscribe/sign-in chrome lead', (o) => !/^SubscribeSign in/.test(o.slice(0, 5))],
+  ], { retries: 2 });
 
-// Astro (astro.build): release post prose must lead the output. Replaces the
-// joshwcomeau.com test after that site started 403-ing non-browser clients.
-tryUrl('https://astro.build/blog/astro-720/', [
-  ['starts in article prose', (o) => /Astro 7\.2/i.test(o.slice(0, 2000)) && o.length > 3000],
-], { retries: 2 });
+  // Substack (The Pragmatic Engineer): same platform, different publication.
+  tryUrl('https://newsletter.pragmaticengineer.com/p/the-pulse-we-need-to-talk-about-migrations', [
+    ['contains article content', (o) => /migrations?/i.test(o) && o.length > 2000],
+  ], { retries: 2 });
 
-// Personal blog (Astro/Gatsby-style static site): prose starts immediately,
-// no landing-page card list.
-// NOTE 2026-08-24: joshwcomeau.com now returns HTTP 403 to non-browser
-// clients — this test SKIPs on network error until/if that lifts. Kept in
-// place so a future unblock is caught automatically.
-tryUrl('https://www.joshwcomeau.com/blog/the-post-developer-era/', [
-  ['starts in article prose', (o) => /^Two years ago|front-end/i.test(o.slice(0, 4000)) && o.length > 5000],
-], { retries: 2 });
+  // Astro (astro.build): release post prose must lead the output. Replaces the
+  // joshwcomeau.com test after that site started 403-ing non-browser clients.
+  tryUrl('https://astro.build/blog/astro-720/', [
+    ['starts in article prose', (o) => /Astro 7\.2/i.test(o.slice(0, 2000)) && o.length > 3000],
+  ], { retries: 2 });
 
-// CSS-Tricks (WordPress): long reference page, table of contents must not be
-// the only thing extracted.
-tryUrl('https://css-tricks.com/snippets/css/a-guide-to-flexbox/', [
-  ['contains reference body', (o) => /flex/i.test(o) && o.length > 10000],
-], { retries: 2 });
+  // Personal blog (Astro/Gatsby-style static site): prose starts immediately,
+  // no landing-page card list.
+  // NOTE 2026-08-24: joshwcomeau.com now returns HTTP 403 to non-browser
+  // clients — this test SKIPs on network error until/if that lifts. Kept in
+  // place so a future unblock is caught automatically.
+  tryUrl('https://www.joshwcomeau.com/blog/the-post-developer-era/', [
+    ['starts in article prose', (o) => /^Two years ago|front-end/i.test(o.slice(0, 4000)) && o.length > 5000],
+  ], { retries: 2 });
 
-// Deno engineering blog (Next.js): upgrade instructions near top is fine;
-// body must contain release notes.
-tryUrl('https://deno.com/blog/v2.3', [
-  ['contains release notes', (o) => /Deno 2\.3/.test(o) && o.length > 8000],
-], { retries: 2 });
+  // CSS-Tricks (WordPress): long reference page, table of contents must not be
+  // the only thing extracted.
+  tryUrl('https://css-tricks.com/snippets/css/a-guide-to-flexbox/', [
+    ['contains reference body', (o) => /flex/i.test(o) && o.length > 10000],
+  ], { retries: 2 });
 
-// V8 dev blog (Eleventy static site): article prose leads directly.
-tryUrl('https://v8.dev/blog/json-stringify', [
-  ['starts in article prose', (o) => o.length > 3000 && /JSON\.stringify/.test(o)],
-], { retries: 2 });
+  // Deno engineering blog (Next.js): upgrade instructions near top is fine;
+  // body must contain release notes.
+  tryUrl('https://deno.com/blog/v2.3', [
+    ['contains release notes', (o) => /Deno 2\.3/.test(o) && o.length > 8000],
+  ], { retries: 2 });
 
-// Rust blog (custom static): date/byline header then prose; substantial body.
-tryUrl('https://blog.rust-lang.org/2026/08/21/enabling-next-solver-on-nightly/', [
-  ['contains article prose', (o) => /trait solver/i.test(o) && o.length > 2000],
-], { retries: 2 });
+  // V8 dev blog (Eleventy static site): article prose leads directly.
+  tryUrl('https://v8.dev/blog/json-stringify', [
+    ['starts in article prose', (o) => o.length > 3000 && /JSON\.stringify/.test(o)],
+  ], { retries: 2 });
 
-console.log(`\n${pass} passed, ${fail} failed`);
-process.exit(fail > 0 ? 1 : 0);
+  // Rust blog (custom static): date/byline header then prose; substantial body.
+  tryUrl('https://blog.rust-lang.org/2026/08/21/enabling-next-solver-on-nightly/', [
+    ['contains article prose', (o) => /trait solver/i.test(o) && o.length > 2000],
+  ], { retries: 2 });
+}
+
+localPages().then(() => {
+  if (process.argv.includes('--live')) livePages();
+  console.log(`\n${pass} passed, ${fail} failed`);
+  process.exit(fail > 0 ? 1 : 0);
+}).catch((err) => {
+  console.error(err);
+  process.exit(1);
+});

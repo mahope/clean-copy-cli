@@ -24,24 +24,28 @@ jobs:
     name: Test GitHub Action (URL to Markdown)
     steps:
       - uses: actions/checkout@v4
-      - name: Convert example.com to Markdown
+      - name: Serve the local test page
+        run: |
+          python3 -m http.server 8099 --bind 127.0.0.1 --directory test-pages >/dev/null 2>&1 &
+          curl -fsS --retry 10 --retry-delay 1 --retry-connrefused -o /dev/null http://127.0.0.1:8099/article.html
+      - name: Convert a page to Markdown
         id: clean-copy
         uses: ./
         with:
-          url: 'https://example.com/'
+          url: 'http://127.0.0.1:8099/article.html'
       - name: Verify output
         run: |
-          printf '%s\n' "${{ steps.clean-copy.outputs.markdown }}" | grep -q 'Example Domain' || (echo 'FAIL: "Example Domain" not found'; exit 1)
+          printf '%s\n' "${{ steps.clean-copy.outputs.markdown }}" | grep -q '^# Local article' || (echo 'FAIL: title not found'; exit 1)
           echo "✅ URL action test passed"
       - name: Test plain mode
         id: clean-copy-plain
         uses: ./
         with:
-          url: 'https://example.com/'
+          url: 'http://127.0.0.1:8099/article.html'
           mode: 'plain'
       - name: Verify plain output
         run: |
-          printf '%s\n' "${{ steps.clean-copy-plain.outputs.markdown }}" | grep -q 'Example Domain' || (echo 'FAIL: plain mode failed'; exit 1)
+          printf '%s\n' "${{ steps.clean-copy-plain.outputs.markdown }}" | grep -q 'Local article' || (echo 'FAIL: plain mode failed'; exit 1)
           echo "✅ Plain mode test passed"
 
       - name: Test wikilinks mode
