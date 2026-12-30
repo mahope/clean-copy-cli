@@ -6,7 +6,7 @@ name: Publish
 # Authentication is npm Trusted Publishing: npm trusts this workflow's GitHub
 # Actions OIDC identity, so there is no token to store. Configured once on
 # npmjs.com under the package's Settings, Trusted Publisher (GitHub Actions,
-# this repository, workflow publish.yml). Needs npm 11.5.1 or newer.
+# this repository, workflow publish.yml). Needs npm 11.5.1 or newer (ships with Node 24).
 
 on:
   push:
@@ -25,10 +25,8 @@ jobs:
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 22
+          node-version: 24
           registry-url: https://registry.npmjs.org
-
-      - run: npm install -g npm@latest
 
       - name: Install
         run: |
